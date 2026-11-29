@@ -1,0 +1,404 @@
+#include <WiFiNINA.h>
+#include <PubSubClient.h>
+#include <Servo.h>
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+#include <DHT.h>
+
+// -------- 1. Wi-Fi Credentials (2.4 GHz) --------
+const char* WIFI_SSID = "Shaurya";
+const char* WIFI_PASS = "12345678";
+
+// -------- 2. HiveMQ Cloud Credentials --------
+const char* MQTT_BROKER = "3d9f29615d304243904ebcbf1d4a1ae9.s1.eu.hivemq.cloud";
+const int   MQTT_PORT   = 8883;
+const char* MQTT_USER   = "Shaurya";
+const char* MQTT_PASS   = "12345678";
+
+const char* TOPIC_CONTROL = "shaurya2510994794/rainshed/control";
+const char* TOPIC_STATUS  = "shaurya2510994794/rainshed/status";
+
+// -------- 3. Hardware Pins & Thresholds --------
+const int RAIN_PIN  = A0;    // Rain sensor AO
+const int LDR_PIN   = 2;     // 3-pin LDR module DO
+const int DHT_PIN   = 5;     // DHT sensor DATA
+const int FAN_PIN   = 6;     // DC Fan Relay IN
+const int SERVO_PIN = 9;     // Servo signal (orange/yellow)
+
+#define DHTTYPE DHT22        // Change to DHT11 if using a blue DHT11
+
+const int   ANGLE_RETRACTED    = 0;     // Shed OPEN angle
+const int   ANGLE_COVERED      = 90;    // Shed CLOSED angle
+const int   RAIN_THRESHOLD     = 650;   // Below = WET, above (+80 hysteresis) = DRY
+const float TEMP_THRESHOLD     = 30.0;  // Auto-fan high temp trigger (°C)
+const float HUMIDITY_LOW_LIGHT = 65.0;  // Auto-fan trigger when Light is LOW (%)
+const float HUMIDITY_HIGH      = 80.0;  // Auto-fan trigger regardless of light (%)
+const bool  LDR_ACTIVE_LOW     = true;  // 3-pin LM393 LDR outputs LOW when bright (HIGH light)
+const bool  RELAY_ACTIVE_LOW   = true;  // Set to false if using Uno D2 buffer OR if fan triggers backwards
+
+// -------- 4. Objects & State --------
+WiFiSSLClient wifiClient;
+PubSubClient mqtt(wifiClient);
+Servo shedServo;
+DHT dht(DHT_PIN, DHTTYPE);
+
+LiquidCrystal_I2C* lcd = nullptr;
+bool   lcdReady        = false;
+bool   lcdBacklightOn  = true;
+String lcdMode         = "AUTO";        // AUTO or CUSTOM
+String customLine1     = "Rain Shed Hub   ";
+String customLine2     = "Custom Display  ";
+String lastLcdLine1    = "";
+String lastLcdLine2    = "";
+
+String mode            = "AUTO";        // AUTO, MANUAL_COVER, MANUAL_RETRACT
+String shedStatus      = "RETRACTED";   // COVERED or RETRACTED
+String fanStatus       = "OFF";         // ON or OFF
+String fanReason       = "IDLE";
+String rainState       = "DRY";         // WET or DRY
+String lightLevel      = "HIGH";        // HIGH or LOW
+
+bool   isWet           = false;
+bool   isLightHigh     = true;
+bool   lastLdrSample   = true;
+bool   fanManual       = false;
+float  tempC           = 0.0;
+float  humidity        = 0.0;
+bool   dhtError        = false;
+
+unsigned long lastSensorCycle = 0;
+unsigned long lastLcdUpdate   = 0;
+unsigned long lastReconnect   = 0;
+unsigned long lastLdrFlipTime = 0;
+
+const unsigned long SENSOR_INTERVAL    = 2000;
+const unsigned long LCD_INTERVAL       = 500;
+const unsigned long RECONNECT_INTERVAL = 5000;
+const unsigned long LDR_DEBOUNCE_MS    = 300;
+
+String pad16(String s) {
+  s.replace("\"", "'");
+  while (s.length() < 16) s += " ";
+  return s.substring(0, 16);
+}
+
+uint8_t detectLcdAddress() {
+  uint8_t candidates[2] = {0x27, 0x3F};
+  for (int i = 0; i < 2; i++) {
+    Wire.beginTransmission(candidates[i]);
+    if (Wire.endTransmission() == 0) {
+      return candidates[i];
+    }
+  }
+  return 0;
+}
+
+void moveShed(bool cover) {
+  String target = cover ? "COVERED" : "RETRACTED";
+  if (shedStatus != target) {
+    shedServo.write(cover ? ANGLE_COVERED : ANGLE_RETRACTED);
+    shedStatus = target;
+    Serial.print("[Servo] Shed -> ");
+    Serial.println(shedStatus);
+  }
+}
+
+void setFanState(bool on, String reason) {
+  String target = on ? "ON" : "OFF";
+  fanReason = reason;
+  if (fanStatus != target) {
+    fanStatus = target;
+    digitalWrite(FAN_PIN, RELAY_ACTIVE_LOW ? (on ? LOW : HIGH) : (on ? HIGH : LOW));
+    Serial.print("[Fan D6] -> ");
+    Serial.print(fanStatus);
+    Serial.print(" (");
+    Serial.print(reason);
+    Serial.println(")");
+  }
+}
+
+void evaluateAutoFan() {
+  bool lowLightHighHum = (!isLightHigh && !dhtError && humidity >= HUMIDITY_LOW_LIGHT);
+  bool highTemp        = (!dhtError && tempC >= TEMP_THRESHOLD);
+  bool extremeHum      = (!dhtError && humidity >= HUMIDITY_HIGH);
+
+  if (lowLightHighHum) {
+    setFanState(true, "LOW_LIGHT+HIGH_HUM");
+  } else if (highTemp) {
+    setFanState(true, "HIGH_TEMP");
+  } else if (extremeHum) {
+    setFanState(true, "HIGH_HUMIDITY");
+  } else if (isWet) {
+    setFanState(true, "RAIN_VENTILATION");
+  } else {
+    setFanState(false, "AUTO_NORMAL");
+  }
+}
+
+void readDHT() {
+  float h = dht.readHumidity();
+  float t = dht.readTemperature();
+
+  if (isnan(h) || isnan(t)) {
+    dhtError = true;
+    Serial.println("[DHT] Read error (NaN) - check D5 wiring");
+  } else {
+    dhtError = false;
+    tempC = t;
+    humidity = h;
+  }
+}
+
+void updateLCD() {
+  String row1, row2;
+
+  if (lcdMode == "CUSTOM") {
+    row1 = pad16(customLine1);
+    row2 = pad16(customLine2);
+  } else {
+    if (dhtError) {
+      row1 = pad16("DHT22 Error");
+    } else {
+      row1 = pad16("T:" + String(tempC, 1) + "C H:" + String((int)round(humidity)) + "%");
+    }
+
+    String r2 = (rainState == "WET" ? "WET " : "DRY ");
+    r2 += (shedStatus == "COVERED" ? "CLS " : "OPN ");
+    r2 += (lightLevel == "HIGH" ? "L:HI " : "L:LO ");
+    r2 += (fanStatus == "ON" ? "F:1" : "F:0");
+    row2 = pad16(r2);
+  }
+
+  lastLcdLine1 = row1;
+  lastLcdLine2 = row2;
+
+  if (!lcdReady || lcd == nullptr) return;
+
+  if (lcdBacklightOn) lcd->backlight();
+  else lcd->noBacklight();
+
+  lcd->setCursor(0, 0);
+  lcd->print(row1);
+  lcd->setCursor(0, 1);
+  lcd->print(row2);
+}
+
+void publishStatus(int rainRaw) {
+  Serial.print("[Sensors] Temp: ");
+  Serial.print(dhtError ? -1.0 : tempC, 1);
+  Serial.print("C | Hum: ");
+  Serial.print(dhtError ? -1.0 : humidity, 1);
+  Serial.print("% | Light: ");
+  Serial.print(lightLevel);
+  Serial.print(" | Rain: ");
+  Serial.print(rainState);
+  Serial.print(" (");
+  Serial.print(rainRaw);
+  Serial.print(") | Shed: ");
+  Serial.print(shedStatus);
+  Serial.print(" | Fan: ");
+  Serial.print(fanStatus);
+  Serial.print(" [");
+  Serial.print(fanReason);
+  Serial.println("]");
+
+  if (!mqtt.connected()) return;
+
+  String payload = "{";
+  payload += "\"temp\":" + String(dhtError ? 0.0 : tempC, 1) + ",";
+  payload += "\"humidity\":" + String(dhtError ? 0.0 : humidity, 1) + ",";
+  payload += "\"dht_ok\":" + String(dhtError ? "false" : "true") + ",";
+  payload += "\"light\":\"" + lightLevel + "\",";
+  payload += "\"rain\":\"" + rainState + "\",";
+  payload += "\"rain_raw\":" + String(rainRaw) + ",";
+  payload += "\"shed_status\":\"" + shedStatus + "\",";
+  payload += "\"fan_status\":\"" + fanStatus + "\",";
+  payload += "\"mode\":\"" + mode + "\",";
+  payload += "\"lcd_backlight\":\"" + String(lcdBacklightOn ? "ON" : "OFF") + "\",";
+  payload += "\"lcd_mode\":\"" + lcdMode + "\",";
+  payload += "\"lcd_line1\":\"" + lastLcdLine1 + "\",";
+  payload += "\"lcd_line2\":\"" + lastLcdLine2 + "\"";
+  payload += "}";
+
+  mqtt.publish(TOPIC_STATUS, payload.c_str());
+}
+
+void onMqttMessage(char* topic, byte* payload, unsigned int length) {
+  String rawCmd = "";
+  for (unsigned int i = 0; i < length; i++) {
+    rawCmd += (char)payload[i];
+  }
+  rawCmd.trim();
+
+  String cmd = rawCmd;
+  cmd.toUpperCase();
+
+  Serial.print("[MQTT In] ");
+  Serial.println(rawCmd);
+
+  if (cmd == "COVER" || cmd == "COVER SHED") {
+    mode = "MANUAL_COVER";
+    moveShed(true);
+  } else if (cmd == "RETRACT" || cmd == "RETRACT SHED") {
+    mode = "MANUAL_RETRACT";
+    moveShed(false);
+  } else if (cmd == "AUTO") {
+    mode = "AUTO";
+    fanManual = false;
+    moveShed(isWet);
+    evaluateAutoFan();
+  } else if (cmd == "FAN_ON") {
+    fanManual = true;
+    setFanState(true, "MANUAL");
+  } else if (cmd == "FAN_OFF") {
+    fanManual = true;
+    setFanState(false, "MANUAL");
+  } else if (cmd == "LCD_ON") {
+    lcdBacklightOn = true;
+  } else if (cmd == "LCD_OFF") {
+    lcdBacklightOn = false;
+  } else if (cmd == "LCD_AUTO") {
+    lcdMode = "AUTO";
+  } else if (cmd.startsWith("LCD_MSG:")) {
+    String body = rawCmd.substring(8);
+    int sep = body.indexOf('|');
+    if (sep >= 0) {
+      customLine1 = pad16(body.substring(0, sep));
+      customLine2 = pad16(body.substring(sep + 1));
+    } else {
+      customLine1 = pad16(body);
+      customLine2 = pad16("");
+    }
+    lcdMode = "CUSTOM";
+    lcdBacklightOn = true;
+  }
+
+  updateLCD();
+  publishStatus(analogRead(RAIN_PIN));
+}
+
+void maintainNetwork() {
+  unsigned long now = millis();
+  if (now - lastReconnect < RECONNECT_INTERVAL) return;
+  lastReconnect = now;
+
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.print("[Wi-Fi] Connecting to ");
+    Serial.println(WIFI_SSID);
+    WiFi.begin(WIFI_SSID, WIFI_PASS);
+    return;
+  }
+
+  if (!mqtt.connected()) {
+    Serial.print("[MQTT] Connecting to HiveMQ Cloud...");
+    String clientId = "Nano33IoT-RainShed-" + String(random(1000, 9999));
+
+    if (mqtt.connect(clientId.c_str(), MQTT_USER, MQTT_PASS)) {
+      Serial.println(" Connected!");
+      mqtt.subscribe(TOPIC_CONTROL);
+      updateLCD();
+      publishStatus(analogRead(RAIN_PIN));
+    } else {
+      Serial.print(" Failed, rc=");
+      Serial.println(mqtt.state());
+    }
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+
+  pinMode(LDR_PIN, INPUT);
+
+  digitalWrite(FAN_PIN, RELAY_ACTIVE_LOW ? HIGH : LOW);
+  pinMode(FAN_PIN, OUTPUT);
+
+  dht.begin();
+  randomSeed(analogRead(RAIN_PIN));
+
+  bool initLdr = digitalRead(LDR_PIN);
+  isLightHigh = LDR_ACTIVE_LOW ? (initLdr == LOW) : (initLdr == HIGH);
+  lastLdrSample = isLightHigh;
+  lightLevel = isLightHigh ? "HIGH" : "LOW";
+
+  shedServo.attach(SERVO_PIN);
+  shedServo.write(ANGLE_RETRACTED);
+
+  Wire.begin();
+  uint8_t lcdAddr = detectLcdAddress();
+  if (lcdAddr != 0) {
+    lcd = new LiquidCrystal_I2C(lcdAddr, 16, 2);
+    lcd->init();
+    lcd->backlight();
+    lcdReady = true;
+    Serial.print("[LCD] Detected at 0x");
+    Serial.println(lcdAddr, HEX);
+    lcd->setCursor(0, 0);
+    lcd->print(pad16("Rain Shed Boot.."));
+    lcd->setCursor(0, 1);
+    lcd->print(pad16("Connecting WiFi"));
+  } else {
+    Serial.println("[LCD] Not detected on I2C (check A4/A5 & 5V power)");
+  }
+
+  mqtt.setServer(MQTT_BROKER, MQTT_PORT);
+  mqtt.setBufferSize(512);
+  mqtt.setCallback(onMqttMessage);
+
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+}
+
+void loop() {
+  if (WiFi.status() == WL_CONNECTED && mqtt.connected()) {
+    mqtt.loop();
+  } else {
+    maintainNetwork();
+  }
+
+  int rainRaw = analogRead(RAIN_PIN);
+  bool ldrPinState = digitalRead(LDR_PIN);
+  bool currentSample = LDR_ACTIVE_LOW ? (ldrPinState == LOW) : (ldrPinState == HIGH);
+
+  bool stateChanged = false;
+  if (currentSample != lastLdrSample) {
+    lastLdrSample = currentSample;
+    lastLdrFlipTime = millis();
+  } else if (currentSample != isLightHigh && (millis() - lastLdrFlipTime >= LDR_DEBOUNCE_MS)) {
+    isLightHigh = currentSample;
+    lightLevel = isLightHigh ? "HIGH" : "LOW";
+    stateChanged = true;
+  }
+
+  if (!isWet && rainRaw < RAIN_THRESHOLD) {
+    isWet = true;
+    rainState = "WET";
+    stateChanged = true;
+  } else if (isWet && rainRaw > (RAIN_THRESHOLD + 80)) {
+    isWet = false;
+    rainState = "DRY";
+    stateChanged = true;
+  }
+
+  bool duePublish = (millis() - lastSensorCycle >= SENSOR_INTERVAL);
+  if (duePublish) {
+    lastSensorCycle = millis();
+    readDHT();
+  }
+
+  if (mode == "AUTO") {
+    moveShed(isWet);
+    if (!fanManual) {
+      evaluateAutoFan();
+    }
+  }
+
+  if (stateChanged || duePublish || (millis() - lastLcdUpdate >= LCD_INTERVAL)) {
+    lastLcdUpdate = millis();
+    updateLCD();
+  }
+
+  if (stateChanged || duePublish) {
+    publishStatus(rainRaw);
+  }
+}
